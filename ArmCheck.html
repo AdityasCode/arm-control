@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; form-action 'none'; base-uri 'none'">
+<title>SO-101 · Follower check</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#eff3f4;color:#183337;font:16px/1.5 system-ui,sans-serif}main{max-width:1020px;margin:4vh auto;padding:0 20px}
+header,section{padding:22px 26px}header{color:#f7ffff;background:#113439;border-radius:19px 19px 0 0}
+.top,.bar{display:flex;gap:10px;align-items:center;justify-content:space-between;flex-wrap:wrap}
+.top{font-weight:650;color:#a0e4d5;letter-spacing:.12em;font-size:12px}h1{font-size:clamp(26px,4vw,36px);line-height:1.2;margin:.5em 0 .25em;letter-spacing:-.025em}p{margin:6px 0}header p{color:#d5e5e6}
+section{background:white;border-radius:0 0 19px 19px}ol{padding-left:22px;margin:0 0 22px}li+li{margin-top:5px}
+button{background:#006757;color:white;font:inherit;font-weight:600;border:none;padding:11px 18px;border-radius:10px;cursor:pointer}
+button:hover{background:#004c41}button:disabled{background:#dae4e5;color:#5b6d70;cursor:default}button:focus-visible{outline:3px solid #c27e1f;outline-offset:3px}
+#copy{background:#e1f1ee;color:#075a50;font-size:14px}#copy:disabled{display:none}
+#status{padding:12px 16px;border-radius:10px;background:#edf3f5;margin:16px 0;font-size:15px}#status[data-mood=warn]{background:#fff3d8;color:#733c00}#status[data-mood=ok]{background:#d9f7ed;color:#00554a}
+.scroll{overflow:auto}table{width:100%;border-collapse:collapse;text-align:left;font-size:15px;font-variant-numeric:tabular-nums;white-space:nowrap}th,td{padding:9px 7px;border-bottom:1px solid #dce5e7}th{font-size:13px;color:#50666a}tr.warn{color:#8e4600}#wrist{background:#fff3d8;color:#683805;padding:10px 14px;font-size:14px;border-radius:10px;margin:10px 0}small,summary{font-size:14px;color:#52686c}small{display:block;margin-top:13px}summary{cursor:pointer;margin-top:16px}textarea{width:100%;min-height:180px;margin-top:8px}
+@media(max-width:570px){main{padding:0 8px;margin:8px auto}section,header{padding:16px}th,td{padding:7px}}
+</style>
+<main>
+<header><div class="top"><span>SO-101 / USB</span><span>READ ONLY</span></div>
+<h1>Follower connection check</h1>
+<p>Checks six motor IDs against the two arms measured on the Mac, then closes the port. No movement commands, setting changes or uploads.</p></header>
+<section>
+<ol>
+<li>Support the arm securely with the controller out of reach. Keep hands clear of the joints. Use the original matching supply for the <b>12V DC follower</b>. Leave the 5V leader disconnected.</li>
+<li>Trace the <b>white USB cable</b> from the 12V base. Plug it directly into the Surface or leave it as the only cable on the USB hub. Both black camera cables can wait. Close other apps using the arm.</li>
+<li>Choose only the arm’s USB serial port. If unsure, check which port appears in Windows Device Manager when you connect the USB cable.</li>
+</ol>
+<div class="bar"><button id="run">Select port and check</button><button id="again" disabled>Recheck same port</button><button id="copy" disabled>Copy results</button></div>
+<div role="status" id="status" aria-live="polite">Ready to check USB communication at 1,000,000 baud.</div>
+<div id="wrist" hidden></div>
+<div class="scroll"><table><thead><tr><th>ID</th><th>Expected joint</th><th>Model</th><th>V</th><th>°C</th><th>Position</th><th>Change</th><th>Limits</th><th>Torque</th><th>Result</th></tr></thead><tbody id="rows"></tbody></table></div>
+<small>Positions and changes are in encoder ticks. Recheck compares with the first complete follower reading on this page. Selecting a port again clears the comparison. Joint names come from ControVirtual. Configured limits are not safe travel targets. Keep the DualSense clear.</small>
+<details id="detail"><summary>Text report</summary><textarea id="report" aria-label="Results" readonly></textarea></details>
+</section>
+</main>
+<script>
+'use strict';
+const names=['Shoulder pan','Shoulder lift','Elbow','Wrist flex','Wrist roll','Gripper'];
+const followerLimits=[[813, 3512], [839, 3222], [868, 3089], [842, 3145], [0, 4095], [2004, 3519]];
+const leaderLimits=[[959, 3211], [881, 3236], [851, 3060], [893, 3194], [0, 4095], [2033, 3304]];
+let base=null,selected=null;
+const el=id=>document.getElementById(id);
+const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+function statusLine(msg,mood=''){el('status').textContent=msg;el('status').dataset.mood=mood}
+function display(results){
+  el('rows').replaceChildren();
+  names.forEach((label,i)=>{
+    const r=results[i],row=document.createElement('tr');
+    if(r&&!r.ok)row.className='warn';
+    for(const v of [i+1,label,r?.model,r?.volts,r?.temp,r?.pos,r?.delta,r?.range,r?.torque,r?.note]){
+      const cell=document.createElement('td');cell.textContent=v??'—';row.append(cell)
+    }
+    el('rows').append(row)
+  })
+}
+// Feetech protocol 0. Only instruction 0x02 (READ), for fixed register ranges.
+const fields={model:[3,2],torque:[40,1],position:[56,2],low:[9,2],high:[11,2],supply:[62,1],temperature:[63,1],mode:[33,1],status:[65,1],moving:[66,1],goalRaw:[42,2],limitRaw:[48,2]};
+function query(id,field){
+  if(!Number.isInteger(id)||id<1||id>6||!Object.hasOwn(fields,field))throw Error('Invalid query');
+  const bytes=[id,4,2,...fields[field]];
+  return Uint8Array.of(255,255,...bytes,~bytes.reduce((a,b)=>a+b,0)&255)
+}
+function extract(buffer,id,n){
+  // Discard unrelated bytes, bad frames and echoed requests before accepting a reply.
+  for(let i=0;i+n+6<=buffer.length;i++){
+    if(buffer[i]!==255||buffer[i+1]!==255||buffer[i+2]!==id||buffer[i+3]!==n+2)continue;
+    const b=buffer.slice(i+2,i+6+n);
+    if((b.reduce((a,v)=>a+v,0)&255)!==255)continue;
+    if(n===2 && b[2]===2 && Object.values(fields).some(([a,l])=>b[3]===a&&b[4]===l))continue;
+    return {err:b[2],value:b[3]+(n===2?256*b[4]:0)}
+  }
+  return null
+}
+async function scan(port,update){
+  let reader,writer,opened=false,stopping=false,pump,failure=null,received=[];
+  const results=[];
+  try{
+    await port.open({baudRate:1000000,dataBits:8,parity:'none',stopBits:1,flowControl:'none'});opened=true;
+    reader=port.readable.getReader();writer=port.writable.getWriter();
+    pump=(async()=>{try{
+      while(!stopping){
+        const {done,value}=await reader.read();
+        if(done){if(!stopping)failure=Error('Port disconnected');break}
+        for(const b of value)received.push(b);
+        if(received.length>1024)received=received.slice(-512)
+      }
+    }catch(e){failure=e}})();
+    await pause(250);
+    async function read(id,field){
+      for(let attempt=0;attempt<2;attempt++){
+        if(failure)throw failure;
+        received=[];
+        await writer.write(query(id,field));
+        const until=performance.now()+185;
+        do{
+          if(failure)throw failure;
+          const reply=extract(received,id,fields[field][1]);
+          if(reply)return reply;
+          await pause(6)
+        }while(performance.now()<until)
+      }
+      return null
+    }
+    for(let id=1;id<=6;id++){
+      const r={ok:false,note:'No valid reply'};
+      const m=await read(id,'model');
+      if(m){
+        r.model=m.value;
+        if(m.err)r.note='Servo error '+m.err;
+        else if(m.value!==777)r.note='Check model';
+        else{
+          const vals={};
+          for(const field of ['torque','position','low','high','supply','temperature','mode','status','moving']){
+            vals[field]=await read(id,field);
+            if(!vals[field]||vals[field].err)break;
+          }
+          const {torque:t,position:p,low,high,supply,temperature,mode,status,moving}=vals;
+          const error=Object.values(vals).find(reply=>reply?.err);
+          if(low&&high&&!high.err)r.range=low.value+'–'+high.value;
+          if(supply&&!supply.err)r.volts=(supply.value/10).toFixed(1);
+          if(temperature&&!temperature.err)r.temp=temperature.value;
+          if(mode&&!mode.err)r.mode=mode.value;
+          if(status&&!status.err)r.status=status.value;
+          if(moving&&!moving.err)r.moving=moving.value;
+          if(t&&!t.err)r.torque=t.value===0?'Off':t.value===1?'On':'Code '+t.value;
+          if(p&&!p.err)r.pos=p.value&32768?-(p.value&32767):p.value;
+          if(error)r.note='Servo error '+error.err;
+          else if(!moving)r.note='Partial reply';
+          else if(r.status||r.moving||r.mode)r.note='Check state';
+          else if(t.value!==0)r.note='Torque active';
+          else if(r.pos<0||r.pos>4095||r.pos<low.value||r.pos>high.value)r.note='Check range';
+          else{r.ok=true;r.note='Responding'}
+        }
+      }
+      results.push(r);update(results)
+    }
+    if(results.every(r=>r.ok)&&matches(results,followerLimits)){
+      const goal=await read(4,'goalRaw'),limit=await read(4,'limitRaw');
+      const w=results[3];
+      if(!goal||!limit||goal.err||limit.err){
+        w.ok=false;w.note='Wrist read incomplete';update(results)
+      }else{
+        w.goalRaw=goal.value;w.limitRaw=limit.value
+      }
+    }
+    return results
+  }finally{
+    stopping=true;
+    if(reader){try{await reader.cancel()}catch{}await pump;reader.releaseLock()}
+    if(writer)writer.releaseLock();
+    if(opened)await port.close()
+  }
+}
+function matches(rows,limits){
+  return rows.length===6&&rows.every((r,i)=>r.range===limits[i].join('–')&&r.model===777)
+}
+async function start(recheck=false){
+  el('run').disabled=true;el('again').disabled=true;el('copy').disabled=true;el('copy').textContent='Copy results';
+  el('wrist').hidden=true;el('wrist').textContent='';el('report').value='';display([]);let info='',rows=[];
+  try{
+    if(!recheck){
+      base=null;selected=null;
+      statusLine('Select the USB serial port for the follower base.');
+      selected=await navigator.serial.requestPort({filters:[{usbVendorId:0x1a86,usbProductId:0x55d3}]});
+    }
+    const ids=selected.getInfo();
+    if(ids.usbVendorId!==0x1a86||ids.usbProductId!==0x55d3)throw Error('USB adapter differs from the Mac readings.');
+    info='USB 1a86:55d3';
+    statusLine('Reading motor state…');
+    await scan(selected,r=>{rows=r;display(rows)});
+    const count=rows.filter(r=>r.model!=null).length;
+    if(!count)statusLine('No valid replies. Check the base USB cable, matching power supply and selected COM port. Leave firmware and motor IDs unchanged.','warn');
+    else if(matches(rows,leaderLimits))statusLine('These limits match the 5V leader. Trace the cable from the 12V gripper base and select its port.','warn');
+    else if(!rows.every(r=>r.ok))statusLine(count+' of 6 IDs replied. Review the flagged rows. Do not force any joints or change settings.','warn');
+    else if(!matches(rows,followerLimits)||!rows.every(r=>Math.abs(Number(r.volts)-12.3)<=1.0))
+      statusLine('The readings differ from the 12V arm on the Mac. Verify the arm and its power supply. Keep existing settings.','warn');
+    else{
+      const w=rows[3];
+      el('wrist').textContent='Wrist ID 4 · measured '+w.pos+' · goal register '+w.goalRaw+' · torque limit '+w.limitRaw+' (raw). '+(w.goalRaw!==w.pos?'Goal differs from position. ':'')+'Keep torque off. This check only verifies communication.';
+      el('wrist').hidden=false;
+      if(base){
+        rows.forEach((r,i)=>{const n=r.pos-base[i];r.delta=n>0?'+'+n:String(n)});
+        display(rows);
+      }else base=rows.map(r=>r.pos);
+      statusLine('6 of 6 responded. Limits match the 12V follower. Torque is off, with no reported motion or fault. Port closed.','ok');
+    }
+  }catch(e){
+    selected=null;base=null;
+    if(e.name==='NotFoundError'){statusLine('No port selected. Only the adapter type found on the Mac is shown. If the list was empty, check the USB cable and Windows Device Manager.');return}
+    statusLine('Check stopped. '+e.message+' Close other serial apps and verify the USB port.','warn')
+  }finally{el('run').disabled=false;el('again').disabled=!selected}
+  el('report').value=['SO-101 · 1000000 baud · read only',new Date().toISOString(),info,el('status').textContent,el('wrist').textContent,'ID / expected joint / model / V / °C / position / change / limits / torque / mode / status / moving / result',
+    ...rows.map((r,i)=>[i+1,names[i],r.model,r.volts,r.temp,r.pos,r.delta,r.range,r.torque,r.mode,r.status,r.moving,r.note].map(x=>x??'-').join(' / '))].join('\n');
+  el('copy').disabled=false
+}
+el('copy').onclick=async()=>{try{await navigator.clipboard.writeText(el('report').value);el('copy').textContent='Copied'}catch{el('detail').open=true;el('report').select();el('copy').textContent='Press Ctrl+C'}};
+el('run').onclick=()=>start(false);
+el('again').onclick=()=>start(true);
+display([]);
+if(!navigator.serial){statusLine('Web Serial is unavailable. Save this file and open it directly in desktop Chrome or Edge on the Surface.','warn');el('run').disabled=true}
+</script>
+</html>
