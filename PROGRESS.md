@@ -13,9 +13,12 @@ Safety rules for rest/return are in `tap.py`.
 - [x] Test button: 5/5 landed and released cleanly; slower approach: 3/3 clicked, gentle
 
 ## Next
-- [ ] Real DualSense in a fixed holder, PS button under base 2221, thumbsticks below travel arc
-- [ ] `tap.py --find` on the PS button, then depth 4 → up until it clicks (user watching)
-- [ ] Full test: PS5 off → robot tap → console boots → Remote Play over hotspot → clean shutdown
+- [x] Real DualSense: PS button found (`--find` contact 2999); `tap.py --contact 2999 --depth 30` woke the PS5
+- [ ] Full test: PS5 off → robot tap → console boots → Remote Play over hotspot → Turn Off PS5 from Remote Play
+
+## Operating rule
+- Always **Turn Off PS5** (not Rest Mode) at the end of a session. Then an outage hits a fully-off console and the PS tap boots it cleanly.
+- No X-press automation for now. Only if an outage ever happens mid-session: look first (Remote Play or a camera), never press blind.
 
 ## Later
 - [ ] Run the same scripts on the Windows controller PC (COM port instead of `/dev/cu.*`)

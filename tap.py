@@ -14,13 +14,13 @@ Rest rules:
  5. Keep the controller outside the folded footprint at PAN_PARK and below the TRAVEL arc.
  6. Move only on an explicit trigger. Refuse to tap unless starting from rest.
 """
-import sys, time, subprocess
+import sys, time, subprocess, signal
 from sts import Bus
 
 PAN_TARGET, PAN_PARK = 2221, 1080   # park ~100 deg away, gripper off the mat
 HOVER, CONTACT, FOLD = 2900, 2966, 3060
 TRAVEL = 2700   # elbow height for all base swings (well above the target)
-DEPTH_MAX = 15
+DEPTH_MAX = 30   # relative to a --find contact, which is already ~20 ticks into the press
 IDS = (1, 2, 3, 4, 5)
 TLIM = {1: 300, 2: 500, 3: 400, 4: 150, 5: 250}
 PRESS_TLIM = 180
@@ -29,17 +29,31 @@ SPEED, ACCEL, LOAD_ABORT = 120, 5, 350
 a = sys.argv[1:]
 park_only = "--park-only" in a
 snap = a[a.index("--snap") + 1] if "--snap" in a else None
-depth = int(a[a.index("--depth") + 1]) if "--depth" in a else 10
+depth = int(a[a.index("--depth") + 1]) if "--depth" in a else 4   # safe default; pass --depth explicitly
 assert 0 <= depth <= DEPTH_MAX
+contact = int(a[a.index("--contact") + 1]) if "--contact" in a else CONTACT
+assert HOVER < contact < FOLD
 
 b = Bus(allow_write=True)
 cur = {i: b.read(i, "pos") for i in IDS}
 goal = dict(cur)
 
 
-def go(i, v, t_max=4.0, tol=12):
+spd = {i: SPEED for i in IDS}
+
+
+def set_speed(i, v):
+    spd[i] = v
+    b.write(i, "goal_speed", v)
+
+
+def go(i, v, t_max=None, tol=12):
+    """Move one joint; time limit scales with distance and current speed unless given."""
     goal[i] = v
+    start_p = b.read(i, "pos")
     b.write(i, "goal", v)
+    if t_max is None:
+        t_max = abs(v - start_p) / spd[i] * 1.6 + 2.0
     end = time.time() + t_max
     while time.time() < end:
         p = b.read(i, "pos")
@@ -53,10 +67,20 @@ def go(i, v, t_max=4.0, tol=12):
     return p
 
 
-def to_park():
+def stop_pushing():
+    """Ctrl+C: immediately aim the elbow 40 ticks up from where it is (stops pressing), slowly."""
+    p = b.read(3, "pos")
+    set_speed(3, 40)
+    go(3, max(TRAVEL, p - 40))
+
+
+def to_park(slow=False):
+    if slow:
+        for i in IDS:
+            set_speed(i, 60)
     b.write(3, "torque_limit", TLIM[3])
     go(3, TRAVEL)
-    go(1, PAN_PARK, t_max=12.0)
+    go(1, PAN_PARK)
     b.write(3, "torque_limit", PRESS_TLIM)   # gentle fold: gravity does the work
     p = go(3, FOLD)
     if FOLD - p > 25:
@@ -80,7 +104,7 @@ try:
         if abs(cur[1] - PAN_PARK) > 30 or cur[3] < FOLD - 40:
             raise SystemExit("not starting from PARK; run with --park-only first")
         go(3, TRAVEL)
-        go(1, PAN_TARGET, t_max=12.0, tol=6)
+        go(1, PAN_TARGET, tol=6)
         go(3, HOVER)
         b.write(3, "torque_limit", PRESS_TLIM)
         if "--find" in a:   # slow search for the touch point; never deeper than FOLD
@@ -96,19 +120,29 @@ try:
             if snap:
                 subprocess.run(["./capture.sh", snap])
             raise SystemExit("find done")
-        b.write(3, "goal_speed", 60)          # slow final approach: softer impact
-        p = go(3, CONTACT + depth, t_max=3.0, tol=3)
-        b.write(3, "goal_speed", SPEED)
+        set_speed(3, 60)                      # slow final approach: softer impact
+        p = go(3, contact + depth, t_max=3.0, tol=3)
+        set_speed(3, SPEED)
         if snap:
             subprocess.run(["./capture.sh", snap])
         time.sleep(0.3)
-        print(f"PRESS goal {CONTACT + depth} reached {p}")
+        print(f"PRESS goal {contact + depth} reached {p}")
     to_park()
 except BaseException as e:
-    print("ERROR:", e)
+    signal.signal(signal.SIGINT, signal.SIG_IGN)   # recovery must not be interrupted
+    stopped = isinstance(e, KeyboardInterrupt)
+    if stopped:
+        print("\nSTOP: lifting off and returning slowly to rest. (Ctrl+C now ignored;"
+              " unplugging the 12V supply is the hard stop, but the arm then drops where it is.)")
+    elif isinstance(e, SystemExit):
+        print(e)
+    else:
+        print("ERROR:", e)
     if enabled:
         try:
-            to_park()
+            if stopped:
+                stop_pushing()
+            to_park(slow=stopped)
         except Exception as e2:
             print("park failed:", e2)
 finally:
