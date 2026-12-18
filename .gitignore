@@ -1,0 +1,7 @@
+.DS_Store
+__pycache__/
+.venv/
+.claude/settings.local.json
+# camera frames (large; may show people/room)
+*.png
+
